@@ -5,6 +5,7 @@ import tempfile
 import gradio as gr
 import plotly.graph_objects as go
 from collections import Counter
+from dataclasses import replace
 
 from ingest import safe_extract_zip, ExtractionLimitsExceeded
 from extractors.common import detect_and_parse
@@ -33,6 +34,10 @@ from detectors.context_filter import apply_suppression
 from scoring import compute_overall_score
 from report import generate_json_report, generate_pdf_report
 from model import ProvenanceLocator, Finding, Severity
+from instruction_evidence import (
+    build_instruction_evidence, direct_user_text, draft_instructions,
+    render_instruction_evidence,
+)
 
 TEMP_DIR = os.environ.get("GRADIO_TEMP_DIR", tempfile.gettempdir())
 
@@ -420,10 +425,15 @@ def _generate_custom_instructions(msgs: list, convs: list, export_format: str = 
     """
     import datetime as _dt
 
-    user_msgs = [m for m in msgs if m.role in ("user", "human")]
+    evidence_profile = build_instruction_evidence(msgs)
+    # Export roles alone are not evidence of authorship: attachments and pasted
+    # quotations can be embedded inside a user message by the export parser.
+    user_msgs = [replace(m, content=direct_user_text(m)) for m in msgs
+                 if m.role in ("user", "human")]
+    user_msgs = [m for m in user_msgs if m.content.strip()]
     ai_msgs = [m for m in msgs if m.role == "assistant"]
     if not user_msgs:
-        return "No user messages found — upload a ChatGPT or Claude export to generate instructions."
+        return render_instruction_evidence(evidence_profile)
 
     total_user = len(user_msgs)
     total_ai = len(ai_msgs)
@@ -630,7 +640,7 @@ def _generate_custom_instructions(msgs: list, convs: list, export_format: str = 
 
     # Header
     lines.append("# Your AI Usage Profile & Custom Instructions")
-    lines.append(f"*Deep analysis of {len(convs):,} conversations and {total_user:,} messages*")
+    lines.append(f"*Heuristic usage counts from {len(convs):,} conversations and {total_user:,} direct user messages*")
     if time_insights:
         lines.append(f"*{time_insights[0]}*")
     lines.append("")
@@ -644,7 +654,7 @@ def _generate_custom_instructions(msgs: list, convs: list, export_format: str = 
     # Top domains
     top_domains = domain_counts.most_common(6)
     if top_domains:
-        lines.append("### Expertise Areas")
+        lines.append("### Topics Mentioned (not verified expertise)")
         for domain, count in top_domains:
             pct = count / total_user * 100
             bar = "█" * min(int(pct / 2), 20)
@@ -657,148 +667,50 @@ def _generate_custom_instructions(msgs: list, convs: list, export_format: str = 
         lines.append("### How You Use AI")
         for task, count in top_tasks:
             pct = count / total_user * 100
-            lines.append(f"- **{task}**: {count} times ({pct:.1f}% of conversations)")
+            lines.append(f"- **{task}**: {count} messages ({pct:.1f}% of direct user messages)")
         lines.append("")
 
     # Communication style
-    lines.append("### Your Communication Style")
+    lines.append("### Observed Message Patterns (not response preferences)")
     style_traits = []
     if avg_len > 400:
-        style_traits.append("**Detailed communicator** — you provide thorough context")
+        style_traits.append("Typical request length: over 400 characters")
     elif avg_len < 100:
-        style_traits.append("**Direct communicator** — you prefer concise requests")
+        style_traits.append("Typical request length: under 100 characters")
     else:
-        style_traits.append("**Balanced communicator** — clear and moderately detailed")
+        style_traits.append("Typical request length: between 100 and 400 characters")
 
     if uses_code > total_user * 0.25:
-        style_traits.append("**Technical user** — frequently shares code")
+        style_traits.append("Code blocks appear in more than a quarter of requests")
     if uses_questions > total_user * 0.4:
-        style_traits.append("**Curious learner** — asks many questions")
+        style_traits.append("More than 40% of requests end with a question mark")
     if direct_commands > total_user * 0.3:
-        style_traits.append("**Action-oriented** — uses direct commands")
+        style_traits.append("More than 30% of requests match the command-word heuristic")
 
     for trait in style_traits:
         lines.append(f"- {trait}")
-    lines.append(f"- **Primary language**: {primary_lang}")
+    lines.append(f"- **Language heuristic**: {primary_lang}; this is not a requested reply language")
     lines.append("")
 
-    # Frequent topics (bigrams)
-    if top_bigrams:
-        lines.append("### Recurring Topics")
-        lines.append(", ".join(top_bigrams[:6]))
-        lines.append("")
+    # Raw ngrams and titles can contain names or secrets. Only the fixed topic
+    # labels above belong in this shareable custom-instruction section.
 
     lines.append("---")
     lines.append("")
 
-    # Build profile parts (shared between ChatGPT and Claude)
-    profile_parts = []
-    if top_domains:
-        domain_list = ", ".join([d for d, _ in top_domains[:4]])
-        profile_parts.append(f"I work primarily with {domain_list}.")
-
-    if "programming" in category_counts and category_counts["programming"] > 10:
-        profile_parts.append("I'm a software developer.")
-    if "data_ai" in category_counts and category_counts["data_ai"] > 10:
-        profile_parts.append("I work with data and machine learning.")
-
-    if top_tasks:
-        main_task = top_tasks[0][0]
-        profile_parts.append(f"I mostly use AI for {main_task.lower()}.")
-
-    if style_traits:
-        if "Direct communicator" in str(style_traits):
-            profile_parts.append("I prefer concise, direct answers.")
-        elif "Detailed communicator" in str(style_traits):
-            profile_parts.append("I appreciate thorough explanations when relevant.")
-
-    if primary_lang != "English":
-        profile_parts.append(f"I often communicate in {primary_lang}.")
-
-    profile_text = " ".join(profile_parts) if profile_parts else "I use AI for various tasks including research, coding, and writing."
-
-    # Build response rules
-    response_rules = [
-        "Be direct and accurate. No filler phrases like 'Certainly!' or 'Great question!'.",
-    ]
-    if uses_code > total_user * 0.2:
-        response_rules.append("Always use fenced code blocks with the language specified.")
-    if task_counts.get("Code Debugging", 0) > 5:
-        response_rules.append("When debugging, explain the root cause first, then the fix.")
-    if task_counts.get("Explanations", 0) > 10:
-        response_rules.append("For explanations, use analogies and concrete examples.")
-    if avg_len < 100:
-        response_rules.append("Keep responses brief unless I ask for detail.")
-    if uses_lists > total_user * 0.15:
-        response_rules.append("Use bullet points for multi-step processes.")
-    response_rules.append("If uncertain, say so clearly instead of guessing.")
-    response_rules.append("Cite sources for factual claims when possible.")
-
-    # Build Claude system prompt
-    claude_prompt = []
-    if top_domains:
-        domain_list = ", ".join([d for d, _ in top_domains[:4]])
-        claude_prompt.append(f"You are assisting a user who works with {domain_list}.")
+    # Only explicit, source-backed candidates enter a draft instruction. Topic
+    # frequency and message length above never become identity or preference facts.
+    lines.append("## Draft Response Instructions")
+    lines.append("")
+    lines.append("Review these suggestions before adding them to ChatGPT, Claude or Gemini. "
+                 "They are not applied automatically and may have been task-specific.")
+    lines.append("")
+    draft = draft_instructions(evidence_profile)
+    if draft:
+        lines.extend(["```text", draft, "```", ""])
     else:
-        claude_prompt.append("You are a helpful assistant.")
-    if "programming" in category_counts:
-        claude_prompt.append("The user frequently works with code — use fenced code blocks.")
-    if avg_len < 100:
-        claude_prompt.append("The user prefers concise responses. Be direct.")
-    if primary_lang != "English":
-        claude_prompt.append(f"The user sometimes communicates in {primary_lang}. Respond in the same language when they do.")
-    claude_prompt.append("Be accurate. If uncertain, acknowledge it rather than hallucinate.")
-
-    # =========================================================================
-    # ORDER SECTIONS BASED ON EXPORT FORMAT
-    # =========================================================================
-    if export_format == "claude":
-        # Claude export: Show Claude instructions FIRST
-        lines.append("## Claude Custom Instructions")
-        lines.append("")
-        lines.append("### Paste into Claude's System Prompt or Project Instructions")
-        lines.append("")
-        lines.append("```")
-        lines.append(" ".join(claude_prompt))
-        lines.append("```")
-        lines.append("")
-        lines.append("---")
-        lines.append("")
-        lines.append("## ChatGPT Custom Instructions (if you also use ChatGPT)")
-        lines.append("")
-    else:
-        # ChatGPT export: Show ChatGPT instructions FIRST
-        lines.append("## ChatGPT Custom Instructions")
-        lines.append("")
-
-    lines.append("### Paste into 'What would you like ChatGPT to know about you?'")
-    lines.append("")
-    lines.append("```")
-    lines.append(profile_text)
-    lines.append("```")
-    lines.append("")
-
-    lines.append("### Paste into 'How would you like ChatGPT to respond?'")
-    lines.append("")
-    lines.append("```")
-    for rule in response_rules:
-        lines.append(f"- {rule}")
-    lines.append("```")
-    lines.append("")
-
-    if export_format != "claude":
-        # ChatGPT export: Show Claude section SECOND
-        lines.append("---")
-        lines.append("")
-        lines.append("## Claude System Prompt (if you also use Claude)")
-        lines.append("")
-        lines.append("```")
-        lines.append(" ".join(claude_prompt))
-        lines.append("```")
-        lines.append("")
-
-    lines.append("---")
-    lines.append("")
+        lines.extend(["No non-conflicting explicit preferences found; no default preferences were invented.", ""])
+    lines.extend([render_instruction_evidence(evidence_profile), "", "---", ""])
 
     # SECTION 4: Security Recommendations based on usage
     lines.append("## Security Recommendations for Your Usage Pattern")
