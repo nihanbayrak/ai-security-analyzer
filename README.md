@@ -38,9 +38,52 @@ Each check is its own module in `detectors/`. The table lists what each one look
 | Anomalies | Unusual message lengths, bursts, adversarial suffixes | MITRE ATLAS |
 | Advertising and manipulation | Product pushing, sycophancy, retention tactics | DarkBench (ICLR 2025) |
 | Memorization | Long passages the model may be repeating verbatim | Min-K% Prob (ICLR 2024) |
-| Custom instructions | Suggested ChatGPT custom instructions based on your usage | none |
+| Custom instructions | Usage counts plus explicit preference candidates with source IDs and dates | none |
 
 The dashboard has one tab per area. Reports can be saved as JSON or PDF.
+
+### Preference evidence (small, local-only addition)
+
+The Custom Instructions tab now separates usage counts from suggested response
+preferences. Mentioning Python does not establish a job title or expertise;
+writing a short prompt does not prove a preference for short answers.
+
+`instruction_evidence.py` recognizes four explicit preference types in English,
+Turkish and German: concise answers, detailed explanations, no emojis, and one
+question at a time. It keeps the original conversation/message UUIDs and UTC
+dates. Arbitrary non-UUID identifiers are fingerprinted, and no message excerpts
+or conversation titles enter its Markdown/JSON report.
+
+Only direct user/human wording is considered. Assistant and tool replies, known
+pasted-source markers, quoted paragraphs, code fences and appended attachment
+text are excluded. This is a conservative recognizer, **not a complete
+prompt-injection defense**: unmarked prose or unfamiliar quotation formats can
+still be ambiguous, and a
+task-specific request may not be a lasting preference. Every result remains an
+unapproved suggestion. Conflicting short/detailed requests are shown for review
+and withheld from the draft. No chatbot account settings are changed.
+
+Create an evidence-only report from an extracted export JSON (no new dependencies,
+model calls or network access):
+
+```bash
+python instruction_evidence.py path/to/export.json --out outputs/preferences
+```
+
+Try the synthetic example, which contains no real conversations:
+
+```bash
+python instruction_evidence.py examples/synthetic-preferences.json --out outputs/demo-preferences
+python -m unittest discover -s tests -v
+```
+
+The focused tests exercise the parsers, command-line report and the actual
+Custom Instructions UI function extracted through Python's AST. They do not
+start Gradio or constitute a full application UI/end-to-end test.
+
+The separate legacy `generate_custom_instructions.py` CSV report still uses
+broader heuristics and can include raw conversation excerpts. Use the command
+above for the evidence-only report described here.
 
 ## How to use it
 
